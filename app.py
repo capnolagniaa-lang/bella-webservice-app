@@ -1901,6 +1901,84 @@ def editor_tratamientos():
         invalidar()
         flash("Tratamientos guardados")
         st.rerun()
+    actualizar_precios_futuros()
+
+
+def turnos_con_precio_viejo():
+    """Turnos futuros pendientes cuyos tratamientos tienen hoy otro precio en el catálogo."""
+    filas = db.fetch(
+        """SELECT t.id, t.fecha_inicio, t.servicios, t.total, t.descuento_porcentaje, t.sena_monto,
+                  c.nombre || ' ' || COALESCE(c.apellido, '') AS cliente,
+                  SUM(tr.precio) AS lista_nueva
+           FROM turnos t
+           JOIN clientes c ON c.id = t.cliente_id
+           JOIN turno_tratamientos tt ON tt.turno_id = t.id
+           JOIN tratamientos tr ON tr.id = tt.tratamiento_id
+           WHERE t.fecha_inicio >= %s AND t.estado IN %s
+           GROUP BY t.id, c.nombre, c.apellido
+           HAVING BOOL_OR(tt.precio IS DISTINCT FROM tr.precio)
+           ORDER BY t.fecha_inicio""",
+        (ahora(), PENDIENTES),
+    )
+    for f in filas:
+        f["total"] = float(f["total"] or 0)
+        f["nuevo_total"] = aplicar_descuento(float(f["lista_nueva"]), float(f["descuento_porcentaje"] or 0))
+        f["sena_monto"] = float(f["sena_monto"] or 0)
+    return filas
+
+
+def actualizar_precios_futuros():
+    st.divider()
+    st.markdown("**🔄 Pasar los precios nuevos a los turnos ya agendados**")
+    st.caption("Los turnos guardan el precio del momento en que se agendaron. Con este botón, los turnos "
+               "**futuros** (reservados o confirmados) toman el precio actual de cada tratamiento, conservando "
+               "su descuento. Los turnos pasados, completados o cancelados no se tocan.")
+    resumen_precios_actualizados()
+    filas = turnos_con_precio_viejo()
+    if not filas:
+        st.success("Todos los turnos futuros ya tienen los precios actuales.")
+        return
+    diferencia = sum(f["nuevo_total"] - f["total"] for f in filas)
+    st.info(f"**{len(filas)} turno(s)** futuros tienen precios viejos. Con los precios actuales suman "
+            f"**{money(diferencia)}** {'más' if diferencia >= 0 else 'menos'}.")
+    with st.expander("Ver turnos afectados"):
+        st.dataframe(pd.DataFrame([{
+            "Fecha": naive(f["fecha_inicio"]).strftime("%d/%m %H:%M"),
+            "Cliente": f["cliente"],
+            "Tratamientos": f["servicios"],
+            "Precio actual del turno": money(f["total"]),
+            "Precio nuevo": money(f["nuevo_total"]),
+            "Seña pagada": money(f["sena_monto"]) if f["sena_monto"] else "—",
+        } for f in filas]), hide_index=True, width="stretch")
+    if st.button(f"🔄 Actualizar precio de {len(filas)} turno(s) futuros", key="actualizar_precios_futuros"):
+        con_sena = []
+        with db.transaction() as cur:
+            for f in filas:
+                cur.execute("""UPDATE turno_tratamientos tt SET precio = tr.precio FROM tratamientos tr
+                               WHERE tr.id = tt.tratamiento_id AND tt.turno_id = %s""", (f["id"],))
+                lista = float(f["lista_nueva"])
+                cur.execute("UPDATE turnos SET precio_lista = %s, total = %s, descuento_monto = %s WHERE id = %s",
+                            (lista, f["nuevo_total"], (lista - f["nuevo_total"]) if f["descuento_porcentaje"] else None,
+                             f["id"]))
+                if f["sena_monto"]:
+                    con_sena.append(f)
+        invalidar()
+        st.session_state["precios_actualizados_con_sena"] = [
+            {"Fecha": naive(f["fecha_inicio"]).strftime("%d/%m %H:%M"), "Cliente": f["cliente"],
+             "Precio viejo": money(f["total"]), "Precio nuevo": money(f["nuevo_total"]),
+             "Seña pagada": money(f["sena_monto"]),
+             "Falta de seña": money(max(0, sena_requerida(f["nuevo_total"]) - f["sena_monto"])),
+             "Resta pagar": money(max(0, f["nuevo_total"] - f["sena_monto"]))} for f in con_sena]
+        flash(f"Precios actualizados en {len(filas)} turno(s)")
+        st.rerun()
+
+
+def resumen_precios_actualizados():
+    con_sena = st.session_state.pop("precios_actualizados_con_sena", None)
+    if con_sena:
+        st.warning(f"**{len(con_sena)} cliente(s) ya habían pagado seña con el precio viejo.** "
+                   "Cobrales la diferencia cuando vengan:")
+        st.dataframe(pd.DataFrame(con_sena), hide_index=True, width="stretch")
 
 
 def pagina_marketing():
